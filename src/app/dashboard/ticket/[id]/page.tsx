@@ -381,17 +381,17 @@ export default function TicketDetails() {
     }
   }
 
-  // --- COMPRA / COTAÇÃO: a compradora sinaliza que já está cotando (ticket #2098) ---
-  async function iniciarCotacao() {
+  // --- COMPRA / COTAÇÃO / SEPARAÇÃO: o atendente sinaliza que já começou (tickets #2098, #2406) ---
+  async function iniciarAtendimento(chave: string) {
     const novoCustomData = {
         ...ticket.custom_data,
-        inicio_cotacao: { responsavel: currentUserName, data: new Date().toISOString() }
+        [chave]: { responsavel: currentUserName, data: new Date().toISOString() }
     }
     const { error } = await supabase.from('tickets').update({ status: 'em_andamento', custom_data: novoCustomData }).eq('id', ticket.id)
     if (!error) {
         setTicket({ ...ticket, status: 'em_andamento', custom_data: novoCustomData })
     } else {
-        alert("Erro ao iniciar cotação: " + error.message)
+        alert("Erro ao iniciar atendimento: " + error.message)
     }
   }
 
@@ -526,7 +526,17 @@ export default function TicketDetails() {
   const faseAtual = ticket.custom_data?.fase_atual || 1
 
   const isCompraCotacao = ticket.category === "Compra" || ticket.category === "Cotação"
-  const inicioCotacao = ticket.custom_data?.inicio_cotacao
+  // Banner "aguardando início / em andamento" com o botão de iniciar atendimento
+  const inicioConfig = isCompraCotacao ? {
+      chave: 'inicio_cotacao', setor: 'Compras', botao: 'Iniciar Cotação',
+      aguardando: 'Aguardando início da cotação', andamento: 'Cotação em andamento',
+      dica: 'Ao começar a cotar, marque o chamado como em andamento para o solicitante acompanhar.',
+  } : ticket.category === "Separação Peças Revenda" ? {
+      chave: 'inicio_separacao', setor: 'Almoxarifado', botao: 'Iniciar Separação',
+      aguardando: 'Aguardando início da separação', andamento: 'Separação em andamento',
+      dica: 'Ao começar a separar as peças, marque o chamado como em andamento para o solicitante acompanhar.',
+  } : null
+  const inicioAtendimento = inicioConfig ? ticket.custom_data?.[inicioConfig.chave] : null
   const acompanhamento: any[] = ticket.custom_data?.acompanhamento || []
   const ticketAtivo = ticket.status !== 'resolvido' && ticket.status !== 'devolvida'
 
@@ -636,29 +646,29 @@ export default function TicketDetails() {
           </div>
       )}
 
-      {/* BANNER COMPRA / COTAÇÃO: aguardando início ou em cotação */}
-      {isCompraCotacao && ticketAtivo && (ticket.status === 'aberto' || inicioCotacao) && (
+      {/* BANNER COMPRA / COTAÇÃO / SEPARAÇÃO: aguardando início ou em andamento */}
+      {inicioConfig && ticketAtivo && (ticket.status === 'aberto' || inicioAtendimento) && (
           <div className={`p-4 rounded shadow-sm border-l-4 ${ticket.status === 'aberto' ? 'bg-amber-50 border-amber-500' : 'bg-yellow-50 border-yellow-500'}`}>
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
                   <div className="flex items-start gap-3">
                       <Clock className={`mt-1 shrink-0 ${ticket.status === 'aberto' ? 'text-amber-600' : 'text-yellow-600'}`} />
                       {ticket.status === 'aberto' ? (
                           <div>
-                              <h3 className="font-bold text-amber-800">Aguardando início da cotação</h3>
-                              <p className="text-sm mt-1 text-amber-900">Ao começar a cotar, marque o chamado como em andamento para o solicitante acompanhar.</p>
+                              <h3 className="font-bold text-amber-800">{inicioConfig.aguardando}</h3>
+                              <p className="text-sm mt-1 text-amber-900">{inicioConfig.dica}</p>
                           </div>
                       ) : (
                           <div>
-                              <h3 className="font-bold text-yellow-800">Cotação em andamento</h3>
+                              <h3 className="font-bold text-yellow-800">{inicioConfig.andamento}</h3>
                               <p className="text-xs text-yellow-700 mt-1 font-semibold">
-                                  Iniciada por {inicioCotacao.responsavel} em {new Date(inicioCotacao.data).toLocaleString('pt-BR')}
+                                  Iniciada por {inicioAtendimento.responsavel} em {new Date(inicioAtendimento.data).toLocaleString('pt-BR')}
                               </p>
                           </div>
                       )}
                   </div>
-                  {ticket.status === 'aberto' && podeAgirNaFase('Compras') && (
-                      <Button onClick={iniciarCotacao} className="bg-amber-600 hover:bg-amber-700 text-white gap-2 font-bold shrink-0">
-                          <FastForward size={16} /> Iniciar Cotação
+                  {ticket.status === 'aberto' && podeAgirNaFase(inicioConfig.setor) && (
+                      <Button onClick={() => iniciarAtendimento(inicioConfig.chave)} className="bg-amber-600 hover:bg-amber-700 text-white gap-2 font-bold shrink-0">
+                          <FastForward size={16} /> {inicioConfig.botao}
                       </Button>
                   )}
               </div>
