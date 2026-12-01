@@ -101,6 +101,11 @@ export function getDisplayStatus(ticket: any): DisplayStatus {
 // Setores responsáveis por dar o próximo passo no ticket. Vazio quando o
 // ticket já está finalizado/devolvido ou não entra em "Pendentes para mim".
 export function getResponsibleSectors(ticket: any): string[] {
+  // Nova Locação devolvida fica pendente para a área da fase escolhida na devolução (ticket #2484)
+  if (ticket.status === 'devolvida' && ticket.category === 'Nova Locação' && ticket.custom_data?.devolucao_estagio) {
+    const setor = NOVA_LOCACAO_STAGES[ticket.custom_data.devolucao_estagio - 1]?.setor
+    return setor ? [setor] : []
+  }
   if (ticket.status === 'resolvido' || ticket.status === 'devolvida') return []
 
   if (ticket.category === 'Nova Locação') {

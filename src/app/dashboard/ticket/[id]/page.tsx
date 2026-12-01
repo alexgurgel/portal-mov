@@ -72,10 +72,23 @@ export default function TicketDetails() {
 
   const [novaNotaAcompanhamento, setNovaNotaAcompanhamento] = useState("")
 
+  const [currentUserId, setCurrentUserId] = useState("")
+  // Nova Locação: fase para onde o ticket é devolvido (ticket #2484)
+  const [faseDevolucao, setFaseDevolucao] = useState("")
+  // Ajuste de anexos enquanto o ticket está devolvido (ticket #2484)
+  const [arquivosAjuste, setArquivosAjuste] = useState<File[]>([])
+  const [slotAjuste, setSlotAjuste] = useState("geral")
+  const [salvandoAnexos, setSalvandoAnexos] = useState(false)
+  // Correção de status pelo admin (ticket #2485)
+  const [statusCorrecao, setStatusCorrecao] = useState("")
+  const [faseCorrecao, setFaseCorrecao] = useState("")
+  const [motivoCorrecao, setMotivoCorrecao] = useState("")
+
   useEffect(() => {
     async function fetchData() {
       const { data: { user } } = await supabase.auth.getUser()
       if (user) {
+        setCurrentUserId(user.id)
         const nome = user.user_metadata?.full_name || user.user_metadata?.name || user.email?.split('@')[0] || "Usuário"
         setCurrentUserName(nome.replace(/[._]/g, ' ').replace(/\b\w/g, (l: string) => l.toUpperCase()))
 
@@ -467,7 +480,8 @@ export default function TicketDetails() {
       }
 
       if (ticket.category === 'Nova Locação') {
-          novoCustomData.devolucao_estagio = ticket.custom_data?.fase_atual || 1
+          // A fase escolhida define qual área corrige e reabre o chamado (ticket #2484)
+          novoCustomData.devolucao_estagio = Number(faseDevolucao) || ticket.custom_data?.fase_atual || 1
           novoCustomData.status_anterior_devolucao = ticket.status
       }
 
@@ -491,6 +505,8 @@ export default function TicketDetails() {
       delete novoCustomData.motivo_devolucao
       delete novoCustomData.responsavel_devolucao
       const novoStatus = novoCustomData.status_anterior_devolucao || 'em_andamento'
+      // Volta para a fase escolhida na devolução (pode ser anterior à fase em que estava)
+      if (novoCustomData.devolucao_estagio) novoCustomData.fase_atual = novoCustomData.devolucao_estagio
       delete novoCustomData.devolucao_estagio
       delete novoCustomData.status_anterior_devolucao
 
@@ -501,6 +517,113 @@ export default function TicketDetails() {
           alert("Chamado reaberto. Edite e avance a fase novamente.")
       } else {
           alert("Erro ao reabrir o chamado.")
+      }
+  }
+
+  // --- AJUSTE DE ANEXOS COM O TICKET DEVOLVIDO (ticket #2484) ---
+  // Remover só tira o arquivo da lista do chamado; o arquivo continua no armazenamento.
+  async function salvarAjusteAnexos(novoCustomData: any, descricao: string) {
+      novoCustomData.ajustes_anexos = [
+          ...(ticket.custom_data?.ajustes_anexos || []),
+          { descricao, usuario: currentUserName, data: new Date().toISOString() }
+      ]
+      const { error } = await supabase.from('tickets').update({ custom_data: novoCustomData }).eq('id', ticket.id)
+      if (!error) {
+          setTicket({ ...ticket, custom_data: novoCustomData })
+      } else {
+          alert("Erro ao salvar anexos: " + error.message)
+      }
+      return !error
+  }
+
+  async function adicionarAnexosAjuste() {
+      if (arquivosAjuste.length === 0) return
+      setSalvandoAnexos(true)
+      try {
+          const enviados = []
+          for (const arquivo of arquivosAjuste) enviados.push(await uploadFile(arquivo))
+
+          const cd: any = { ...ticket.custom_data }
+          if (slotAjuste === 'geral') {
+              cd.anexos = [...listaExibicao, ...enviados]
+              cd.nome_arquivo_anexo = cd.anexos[0]?.nome || ""
+              cd.url_arquivo_anexo = cd.anexos[0]?.url || ""
+          } else {
+              const docs = { ...(cd.documentos_estagio1 || {}) }
+              const atual = docs[slotAjuste]
+              docs[slotAjuste] = [...(Array.isArray(atual) ? atual : atual ? [atual] : []), ...enviados]
+              cd.documentos_estagio1 = docs
+          }
+          if (await salvarAjusteAnexos(cd, `Adicionou ${enviados.map(e => e.nome).join(', ')}`)) setArquivosAjuste([])
+      } catch (err: any) { alert(err.message) }
+      setSalvandoAnexos(false)
+  }
+
+  async function removerAnexoAjuste(slot: string, idx: number) {
+      const cd: any = { ...ticket.custom_data }
+      let removido: any
+      if (slot === 'geral') {
+          const lista = [...listaExibicao]
+          removido = lista.splice(idx, 1)[0]
+          cd.anexos = lista
+          cd.nome_arquivo_anexo = lista[0]?.nome || ""
+          cd.url_arquivo_anexo = lista[0]?.url || ""
+      } else {
+          const docs = { ...(cd.documentos_estagio1 || {}) }
+          const lista = Array.isArray(docs[slot]) ? [...docs[slot]] : docs[slot] ? [docs[slot]] : []
+          removido = lista.splice(idx, 1)[0]
+          docs[slot] = lista
+          cd.documentos_estagio1 = docs
+      }
+      await salvarAjusteAnexos(cd, `Removeu ${removido?.nome || 'arquivo'}`)
+  }
+
+  // --- CORREÇÃO DE STATUS PELO ADMIN (ticket #2485) ---
+  // Desfaz finalização/devolução feita por engano e, na Nova Locação, ajusta a fase.
+  async function aplicarCorrecaoStatus() {
+      if (!statusCorrecao) return alert("Escolha o novo status.")
+      if (!motivoCorrecao.trim()) return alert("Informe o motivo da correção.")
+
+      const cd: any = { ...ticket.custom_data }
+      const registro: any = {
+          de: ticket.status, para: statusCorrecao,
+          motivo: motivoCorrecao.trim(), usuario: currentUserName, data: new Date().toISOString(),
+      }
+
+      if (ticket.status === 'devolvida' && statusCorrecao !== 'devolvida') {
+          registro.devolucao_desfeita = { motivo: cd.motivo_devolucao, responsavel: cd.responsavel_devolucao }
+          delete cd.motivo_devolucao
+          delete cd.responsavel_devolucao
+          delete cd.devolucao_estagio
+          delete cd.status_anterior_devolucao
+      }
+      if (ticket.status === 'resolvido' && statusCorrecao !== 'resolvido') {
+          registro.resolucao_desfeita = cd.resolucao_global
+          delete cd.resolucao_global
+      }
+      if (statusCorrecao === 'resolvido' && ticket.status !== 'resolvido') {
+          cd.resolucao_global = {
+              data_resolucao: new Date().toISOString(),
+              obs: `Finalizado por correção do admin: ${motivoCorrecao.trim()}`,
+              arquivo: null,
+              responsavel: currentUserName,
+          }
+      }
+      if (isNovaLocacao && faseCorrecao && Number(faseCorrecao) !== (cd.fase_atual || 1)) {
+          registro.fase_de = cd.fase_atual || 1
+          registro.fase_para = Number(faseCorrecao)
+          cd.fase_atual = Number(faseCorrecao)
+      }
+      cd.correcoes_status = [...(cd.correcoes_status || []), registro]
+
+      const { error } = await supabase.from('tickets').update({ status: statusCorrecao, custom_data: cd }).eq('id', ticket.id)
+      if (!error) {
+          setTicket({ ...ticket, status: statusCorrecao, custom_data: cd })
+          setStatusCorrecao("")
+          setFaseCorrecao("")
+          setMotivoCorrecao("")
+      } else {
+          alert("Erro ao corrigir status: " + error.message)
       }
   }
 
@@ -546,6 +669,17 @@ export default function TicketDetails() {
   const devolucaoEstagio = ticket.custom_data?.devolucao_estagio
   const podeReabrirNovaLocacao = isNovaLocacao && ticket.status === 'devolvida' && devolucaoEstagio &&
       podeAgirNaFase(NOVA_LOCACAO_STAGES[devolucaoEstagio - 1]?.setor)
+  // Com a Nova Locação devolvida, a área da fase, quem abriu e o admin corrigem os anexos
+  const podeAjustarAnexos = isNovaLocacao && ticket.status === 'devolvida' &&
+      (podeReabrirNovaLocacao || userRole === 'admin' || (!!currentUserId && currentUserId === ticket.user_id))
+  const docsEstagio1 = ticket.custom_data?.documentos_estagio1 || {}
+  const slotsEstagio1 = Array.from(new Set([...Object.keys(DOCUMENTOS_ESTAGIO1_LABELS), ...Object.keys(docsEstagio1)]))
+  const isAdmin = userRole === 'admin'
+  const STATUS_CORRECAO = [
+      { valor: 'aberto', label: 'Aberto' },
+      { valor: 'em_andamento', label: 'Em Andamento' },
+      { valor: 'resolvido', label: 'Finalizado' },
+  ]
 
   return (
     <div className="p-4 md:p-8 max-w-6xl mx-auto space-y-6">
@@ -683,6 +817,11 @@ export default function TicketDetails() {
                       <div>
                           <h3 className="font-bold text-orange-800">Solicitação Devolvida (Global)</h3>
                           <p className="text-orange-900 mt-1 font-medium">Motivo: "{ticket.custom_data.motivo_devolucao}"</p>
+                          {isNovaLocacao && devolucaoEstagio && (
+                              <p className="text-orange-800 text-sm mt-1">
+                                  Devolvido para a fase {devolucaoEstagio}: <b>{NOVA_LOCACAO_STAGES[devolucaoEstagio - 1]?.label}</b> ({NOVA_LOCACAO_STAGES[devolucaoEstagio - 1]?.setor})
+                              </p>
+                          )}
                           {ticket.custom_data.responsavel_devolucao && (
                               <p className="text-orange-700 text-xs mt-2 flex items-center gap-1 font-semibold">
                                  <User size={14}/> Devolvido por: {ticket.custom_data.responsavel_devolucao}
@@ -911,14 +1050,21 @@ export default function TicketDetails() {
                                 {listaExibicao.map((anexo: any, idx: number) => (
                                     <div key={idx} className="flex items-center justify-between bg-white p-2 rounded border border-blue-100 shadow-sm">
                                         <span className="text-sm text-gray-600 truncate max-w-[200px]">{anexo.nome}</span>
-                                        <Button
-                                            variant="outline"
-                                            size="sm"
-                                            className="text-blue-700 border-blue-200 hover:bg-blue-50 h-8"
-                                            onClick={() => window.open(anexo.url, '_blank')}
-                                        >
-                                            Baixar
-                                        </Button>
+                                        <div className="flex gap-1 shrink-0">
+                                            <Button
+                                                variant="outline"
+                                                size="sm"
+                                                className="text-blue-700 border-blue-200 hover:bg-blue-50 h-8"
+                                                onClick={() => window.open(anexo.url, '_blank')}
+                                            >
+                                                Baixar
+                                            </Button>
+                                            {podeAjustarAnexos && (
+                                                <Button variant="outline" size="sm" title="Remover do chamado" className="text-red-600 border-red-200 hover:bg-red-50 h-8 w-8 p-0" onClick={() => removerAnexoAjuste('geral', idx)}>
+                                                    <XCircle size={14} />
+                                                </Button>
+                                            )}
+                                        </div>
                                     </div>
                                 ))}
                             </div>
@@ -946,18 +1092,62 @@ export default function TicketDetails() {
                                                 </span>
                                                 <span className="text-sm text-gray-600 truncate block max-w-[200px]">{arquivo.nome}</span>
                                             </div>
-                                            <Button
-                                                variant="outline"
-                                                size="sm"
-                                                className="text-amber-700 border-amber-200 hover:bg-amber-50 h-8"
-                                                onClick={() => window.open(arquivo.url, '_blank')}
-                                            >
-                                                Baixar
-                                            </Button>
+                                            <div className="flex gap-1 shrink-0">
+                                                <Button
+                                                    variant="outline"
+                                                    size="sm"
+                                                    className="text-amber-700 border-amber-200 hover:bg-amber-50 h-8"
+                                                    onClick={() => window.open(arquivo.url, '_blank')}
+                                                >
+                                                    Baixar
+                                                </Button>
+                                                {podeAjustarAnexos && (
+                                                    <Button variant="outline" size="sm" title="Remover do chamado" className="text-red-600 border-red-200 hover:bg-red-50 h-8 w-8 p-0" onClick={() => removerAnexoAjuste(key, idx)}>
+                                                        <XCircle size={14} />
+                                                    </Button>
+                                                )}
+                                            </div>
                                         </div>
                                     ))
                                 })}
                             </div>
+                        </div>
+                    )}
+
+                    {/* AJUSTE DE ANEXOS COM A NOVA LOCAÇÃO DEVOLVIDA (ticket #2484) */}
+                    {podeAjustarAnexos && (
+                        <div className="mt-4 p-4 bg-orange-50 border border-orange-200 rounded space-y-3">
+                            <p className="text-sm font-bold text-orange-800 uppercase flex items-center gap-2"><UploadCloud size={16}/> Ajustar anexos</p>
+                            <p className="text-xs text-orange-900">
+                                O chamado está devolvido: substitua os anexos incorretos ou inclua os que faltam (use o <XCircle size={12} className="inline"/> para tirar um arquivo errado). Depois, a área da fase reabre o chamado.
+                            </p>
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-2 items-end">
+                                <div>
+                                    <Label className="text-xs">Tipo de documento</Label>
+                                    <Select value={slotAjuste} onValueChange={setSlotAjuste}>
+                                        <SelectTrigger className="bg-white"><SelectValue /></SelectTrigger>
+                                        <SelectContent>
+                                            <SelectItem value="geral">Arquivos anexados (geral)</SelectItem>
+                                            {slotsEstagio1.map(slot => (
+                                                <SelectItem key={slot} value={slot}>{DOCUMENTOS_ESTAGIO1_LABELS[slot] || formatKey(slot)}</SelectItem>
+                                            ))}
+                                        </SelectContent>
+                                    </Select>
+                                </div>
+                                <div className="md:col-span-2 flex gap-2">
+                                    <Input type="file" multiple className="bg-white cursor-pointer" onChange={e => setArquivosAjuste(Array.from(e.target.files || []))} />
+                                    <Button onClick={adicionarAnexosAjuste} disabled={arquivosAjuste.length === 0 || salvandoAnexos} className="bg-orange-600 hover:bg-orange-700 text-white shrink-0">
+                                        {salvandoAnexos ? 'Enviando...' : 'Adicionar'}
+                                    </Button>
+                                </div>
+                            </div>
+                            {(ticket.custom_data?.ajustes_anexos || []).length > 0 && (
+                                <ul className="text-[11px] text-orange-800 space-y-0.5">
+                                    {ticket.custom_data.ajustes_anexos.map((a: any, i: number) => (
+                                        <li key={i}>{new Date(a.data).toLocaleString('pt-BR')} — {a.usuario}: {a.descricao}</li>
+                                    ))}
+                                </ul>
+                            )}
                         </div>
                     )}
 
@@ -1004,7 +1194,7 @@ export default function TicketDetails() {
             <div className="flex gap-4 justify-end mt-6 border-t pt-6">
                 {ticket.status !== 'resolvido' && ticket.status !== 'devolvida' && (
                     <>
-                        <Button variant="outline" onClick={() => setReturnModalOpen(true)} className="border-orange-200 text-orange-700 hover:bg-orange-50 hover:text-orange-800 gap-2">
+                        <Button variant="outline" onClick={() => { setFaseDevolucao(String(Math.max(faseAtual - 1, 1))); setReturnModalOpen(true) }} className="border-orange-200 text-orange-700 hover:bg-orange-50 hover:text-orange-800 gap-2">
                             <Undo2 size={16} /> Devolver Tudo
                         </Button>
                         
@@ -1036,6 +1226,59 @@ export default function TicketDetails() {
             </div>
         </div>
       </div>
+
+      {/* CORREÇÃO DE STATUS (SÓ ADMIN, ticket #2485) */}
+      {isAdmin && (
+          <Card className="border-dashed">
+              <CardHeader>
+                  <CardTitle className="text-base flex items-center gap-2"><RotateCcw size={16}/> Corrigir status (admin)</CardTitle>
+                  <CardDescription>Use para desfazer uma finalização ou devolução feita por engano{isNovaLocacao ? ', ou mudar a fase da locação' : ''}.</CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                  <div className={`grid grid-cols-1 ${isNovaLocacao ? 'md:grid-cols-2' : ''} gap-3`}>
+                      <div>
+                          <Label>Novo status</Label>
+                          <Select value={statusCorrecao} onValueChange={setStatusCorrecao}>
+                              <SelectTrigger><SelectValue placeholder="Escolha..." /></SelectTrigger>
+                              <SelectContent>
+                                  {STATUS_CORRECAO.map(s => <SelectItem key={s.valor} value={s.valor}>{s.label}</SelectItem>)}
+                              </SelectContent>
+                          </Select>
+                      </div>
+                      {isNovaLocacao && (
+                          <div>
+                              <Label>Fase (opcional)</Label>
+                              <Select value={faseCorrecao} onValueChange={setFaseCorrecao}>
+                                  <SelectTrigger><SelectValue placeholder={`Manter fase ${faseAtual}`} /></SelectTrigger>
+                                  <SelectContent>
+                                      {NOVA_LOCACAO_STAGES.map(s => <SelectItem key={s.fase} value={String(s.fase)}>{s.fase}. {s.label}</SelectItem>)}
+                                  </SelectContent>
+                              </Select>
+                          </div>
+                      )}
+                  </div>
+                  <div>
+                      <Label>Motivo da correção *</Label>
+                      <Input value={motivoCorrecao} onChange={e => setMotivoCorrecao(e.target.value)} placeholder="Ex: finalizado por engano" />
+                  </div>
+                  <div className="flex justify-end">
+                      <Button onClick={aplicarCorrecaoStatus} disabled={!statusCorrecao || !motivoCorrecao.trim()} className="bg-black text-white hover:bg-gray-800">
+                          Aplicar correção
+                      </Button>
+                  </div>
+                  {(ticket.custom_data?.correcoes_status || []).length > 0 && (
+                      <ul className="text-[11px] text-gray-500 space-y-0.5 border-t pt-2">
+                          {ticket.custom_data.correcoes_status.map((c: any, i: number) => (
+                              <li key={i}>
+                                  {new Date(c.data).toLocaleString('pt-BR')} — {c.usuario}: {c.de} → {c.para}
+                                  {c.fase_para ? ` (fase ${c.fase_de} → ${c.fase_para})` : ''} — &quot;{c.motivo}&quot;
+                              </li>
+                          ))}
+                      </ul>
+                  )}
+              </CardContent>
+          </Card>
+      )}
 
       {/* HISTÓRICO DO PROCESSO (NOVA LOCAÇÃO) */}
       {isNovaLocacao && <HistoricoEstagiosTimeline historico={ticket.custom_data?.historico_estagios} />}
@@ -1182,6 +1425,20 @@ export default function TicketDetails() {
         <DialogContent>
             <DialogHeader><DialogTitle>Devolver Solicitação Inteira</DialogTitle></DialogHeader>
             <div className="py-4 space-y-4">
+                {isNovaLocacao && (
+                    <div>
+                        <Label>Devolver para qual fase?</Label>
+                        <Select value={faseDevolucao} onValueChange={setFaseDevolucao}>
+                            <SelectTrigger><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                                {NOVA_LOCACAO_STAGES.filter(s => s.fase <= faseAtual).map(s => (
+                                    <SelectItem key={s.fase} value={String(s.fase)}>{s.fase}. {s.label} ({s.setor})</SelectItem>
+                                ))}
+                            </SelectContent>
+                        </Select>
+                        <p className="text-xs text-gray-500 mt-1">A área dessa fase poderá corrigir os anexos e reabrir o chamado.</p>
+                    </div>
+                )}
                 <Label>Motivo</Label><Textarea rows={4} value={returnReason} onChange={e => setReturnReason(e.target.value)}/>
             </div>
             <DialogFooter>

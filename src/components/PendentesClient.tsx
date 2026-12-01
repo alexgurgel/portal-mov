@@ -59,7 +59,7 @@ export default function PendentesClient() {
       const { data: ticketsData } = await supabase
         .from('tickets')
         .select('*')
-        .not('status', 'in', '(resolvido,devolvida)')
+        .neq('status', 'resolvido')
         .neq('category', 'Controle de Relatorio')
         .order('created_at', { ascending: false })
 
